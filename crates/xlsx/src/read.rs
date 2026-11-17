@@ -65,8 +65,12 @@ impl Ctx<'_> {
         for p in list {
             match index.get(p.text.as_str()) {
                 Some(&i) => {
-                    if kept.get(i).is_some_and(|k| *k != p) {
-                        conflicts += 1;
+                    if let Some(k) = kept.get_mut(i) {
+                        if k.runs.is_empty() && !p.runs.is_empty() {
+                            *k = p;
+                        } else if !k.runs.is_empty() && !p.runs.is_empty() && k.runs != p.runs {
+                            conflicts += 1;
+                        }
                     }
                 }
                 None => {

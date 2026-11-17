@@ -1040,6 +1040,9 @@ pub struct ShapeFormat {
     pub anchor: Option<ShapeTextAnchor>,
     /// Paragraphs run right to left (`a:pPr rtl`).
     pub rtl: bool,
+    /// Normalized `0.0..=1.0` closed/open contours from DrawingML `a:custGeom/a:pathLst`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_paths: Vec<Vec<[f32; 2]>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

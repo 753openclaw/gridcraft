@@ -126,88 +126,184 @@ fn mime_for(name: &str) -> &'static str {
     }
 }
 
+fn drawing_children(children: &[El]) -> Vec<&El> {
+    children
+        .iter()
+        .flat_map(|o| match o.name.as_str() {
+            "AlternateContent" => o
+                .child("Choice")
+                .filter(|c| {
+                    // Office Math is taken only when the box holds one equation that
+                    // converts: otherwise the fallback (a picture or text from the writer)
+                    // keeps everything visible.
+                    c.child("graphicFrame").is_some()
+                        || c.child("sp").and_then(|sp| sp.child("txBody")).and_then(crate::omml::equation_source).is_some()
+                })
+                .or_else(|| o.child("Fallback"))
+                .map(|c| c.children.iter().collect())
+                .unwrap_or_default(),
+            _ => vec![o],
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+struct GroupSpace {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    scale_x: f64,
+    scale_y: f64,
+    mode: AnchorMode,
+}
+
+fn xfrm_pair(xf: Option<&El>, name: &str, a: &str, b: &str) -> Option<(f64, f64)> {
+    let e = xf?.child(name)?;
+    Some((e.attr_i64(a).unwrap_or(0) as f64, e.attr_i64(b).unwrap_or(0) as f64))
+}
+
+fn obj_xfrm(obj: &El) -> Option<&El> {
+    match obj.name.as_str() {
+        "graphicFrame" => obj.child("xfrm"),
+        "grpSp" => obj.path(&["grpSpPr", "xfrm"]),
+        _ => obj.path(&["spPr", "xfrm"]),
+    }
+}
+
+fn anchor_from_rect(sheet: &Sheet, x: f64, y: f64, w: f64, h: f64, mode: AnchorMode) -> Anchor {
+    let x = x.max(0.0);
+    let y = y.max(0.0);
+    let col = sheet.col_at(x);
+    let row = sheet.row_at(y);
+    Anchor {
+        cell: CellRef::new(row, col),
+        dx: (x - sheet.col_left(col)).max(0.0) as f32,
+        dy: (y - sheet.row_top(row)).max(0.0) as f32,
+        width: w.max(0.0) as f32,
+        height: h.max(0.0) as f32,
+        mode,
+    }
+}
+
 pub fn read_drawing(cx: &mut Ctx<'_>, part: &str, sheet: &mut Sheet) -> Result<(), IoError> {
     let Some(x) = cx.optional_xml(part)? else { return Ok(()) };
     let rels = cx.pkg.rels(part)?;
     for (n, a) in x.children.iter().enumerate() {
         let Some(anchor) = read_anchor(a, sheet) else { continue };
         let n = n + 1;
-        // Objects in markup-compatibility blocks: the first choice (chartex frames, or Office Math
-        // that converts to LaTeX), else the fallback.
-        let objs: Vec<&El> = a
-            .children
-            .iter()
-            .flat_map(|o| match o.name.as_str() {
-                "AlternateContent" => o
-                    .child("Choice")
-                    .filter(|c| {
-                        // Office Math is taken only when the box holds one equation that
-                        // converts: otherwise the fallback (a picture or text from the writer)
-                        // keeps everything visible.
-                        c.child("graphicFrame").is_some()
-                            || c.child("sp").and_then(|sp| sp.child("txBody")).and_then(crate::omml::equation_source).is_some()
-                    })
-                    .or_else(|| o.child("Fallback"))
-                    .map(|c| c.children.iter().collect())
-                    .unwrap_or_default(),
-                _ => vec![o],
-            })
-            .collect();
-        for obj in objs {
-            match obj.name.as_str() {
-                "pic" => {
-                    let Some(rid) = obj.path(&["blipFill", "blip"]).and_then(|b| b.attr("embed")) else { continue };
-                    let Some(rel) = rels.iter().find(|r| r.id == rid && !r.external) else {
-                        cx.warn("a linked (not embedded) picture was skipped");
-                        continue;
-                    };
-                    let target = rel.target.clone();
-                    let Some(data) = cx.pkg.read(&target)? else {
-                        cx.warn(format!("missing picture {target}"));
-                        continue;
-                    };
-                    let alt = obj.path(&["nvPicPr", "cNvPr"]).and_then(|c| c.attr("descr")).unwrap_or("").to_string();
-                    let id = cx.next_object_id();
-                    sheet.images.push(Image { id, anchor, data: data.into(), mime: mime_for(&target).to_string(), alt });
-                }
-                "graphicFrame" => {
-                    let Some(gd) = obj.path(&["graphic", "graphicData"]) else { continue };
-                    let uri = gd.attr("uri").unwrap_or("");
-                    if let Some(rid) = gd.child("chart").and_then(|c| c.attr("id")) {
-                        let Some(rel) = rels.iter().find(|r| r.id == rid) else {
-                            cx.warn(format!("a chart without its chart part was skipped ({part}, object {n})"));
-                            continue;
-                        };
-                        let target = rel.target.clone();
-                        if let Some(cx_xml) = cx.optional_xml(&target)? {
-                            let chartex = uri.contains("chartex");
-                            match if chartex { crate::chartex::read_chartex(&cx_xml) } else { crate::chart::read_chart(&cx_xml) } {
-                                Some(mut ch) => {
-                                    ch.id = cx.next_object_id();
-                                    ch.anchor = anchor;
-                                    sheet.charts.push(ch);
-                                }
-                                None => cx.warn(format!("chart {target} has no supported plot and was skipped")),
-                            }
-                        } else {
-                            cx.warn(format!("chart {target} is missing from the package and was skipped ({part}, object {n})"));
+        let x0 = sheet.col_left(anchor.cell.col) + anchor.dx as f64;
+        let y0 = sheet.row_top(anchor.cell.row) + anchor.dy as f64;
+        let px = 1.0 / EMU_PER_PX;
+        let space = GroupSpace { x: x0, y: y0, w: anchor.width as f64, h: anchor.height as f64, scale_x: px, scale_y: px, mode: anchor.mode };
+        for obj in drawing_children(&a.children) {
+            read_drawing_obj(cx, (part, n), &rels, sheet, obj, anchor, space, 0)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_drawing_obj(
+    cx: &mut Ctx<'_>,
+    (part, n): (&str, usize),
+    rels: &[crate::package::Rel],
+    sheet: &mut Sheet,
+    obj: &El,
+    anchor: Anchor,
+    space: GroupSpace,
+    depth: usize,
+) -> Result<(), IoError> {
+    match obj.name.as_str() {
+        "pic" => {
+            if let Some(ext) = xfrm_pair(obj_xfrm(obj), "ext", "cx", "cy")
+                && (ext.0 <= 0.0 || ext.1 <= 0.0)
+            {
+                return Ok(());
+            }
+            let Some(rid) = obj.path(&["blipFill", "blip"]).and_then(|b| b.attr("embed")) else { return Ok(()) };
+            let Some(rel) = rels.iter().find(|r| r.id == rid && !r.external) else {
+                cx.warn("a linked (not embedded) picture was skipped");
+                return Ok(());
+            };
+            let target = rel.target.clone();
+            let Some(data) = cx.pkg.read(&target)? else {
+                cx.warn(format!("missing picture {target}"));
+                return Ok(());
+            };
+            let alt = obj.path(&["nvPicPr", "cNvPr"]).and_then(|c| c.attr("descr")).unwrap_or("").to_string();
+            let id = cx.next_object_id();
+            sheet.images.push(Image { id, anchor, data: data.into(), mime: mime_for(&target).to_string(), alt });
+        }
+        "graphicFrame" => {
+            let Some(gd) = obj.path(&["graphic", "graphicData"]) else { return Ok(()) };
+            let uri = gd.attr("uri").unwrap_or("");
+            if let Some(rid) = gd.child("chart").and_then(|c| c.attr("id")) {
+                let Some(rel) = rels.iter().find(|r| r.id == rid) else {
+                    cx.warn(format!("a chart without its chart part was skipped ({part}, object {n})"));
+                    return Ok(());
+                };
+                let target = rel.target.clone();
+                if let Some(cx_xml) = cx.optional_xml(&target)? {
+                    let chartex = uri.contains("chartex");
+                    match if chartex { crate::chartex::read_chartex(&cx_xml) } else { crate::chart::read_chart(&cx_xml) } {
+                        Some(mut ch) => {
+                            ch.id = cx.next_object_id();
+                            ch.anchor = anchor;
+                            sheet.charts.push(ch);
                         }
-                    } else if uri.contains("chartex") || uri.contains("chartEx") {
-                        cx.warn(format!("a histogram, waterfall, treemap… chart without its chart part was skipped ({part}, object {n})"));
-                    } else {
-                        cx.warn(format!("an embedded object (SmartArt, OLE…) was skipped ({part}, object {n})"));
+                        None => cx.warn(format!("chart {target} has no supported plot and was skipped")),
                     }
+                } else {
+                    cx.warn(format!("chart {target} is missing from the package and was skipped ({part}, object {n})"));
                 }
-                "sp" | "cxnSp" => {
-                    if let Some(s) = read_shape(obj, anchor) {
-                        let id = cx.next_object_id();
-                        sheet.shapes.push(Shape { id, ..s });
-                    }
-                }
-                "grpSp" => cx.warn(format!("grouped shapes are not supported and were skipped ({part}, object {n})")),
-                _ => {}
+            } else if uri.contains("chartex") || uri.contains("chartEx") {
+                cx.warn(format!("a histogram, waterfall, treemap… chart without its chart part was skipped ({part}, object {n})"));
+            } else {
+                cx.warn(format!("an embedded object (SmartArt, OLE…) was skipped ({part}, object {n})"));
             }
         }
+        "sp" | "cxnSp" => {
+            if let Some(s) = read_shape(obj, anchor) {
+                let id = cx.next_object_id();
+                sheet.shapes.push(Shape { id, ..s });
+            }
+        }
+        "grpSp" => {
+            if depth >= 64 {
+                cx.warn(format!("grouped shapes are not supported and were skipped ({part}, object {n})"));
+                return Ok(());
+            }
+            let xf = obj_xfrm(obj);
+            let origin = xfrm_pair(xf, "chOff", "x", "y").or_else(|| xfrm_pair(xf, "off", "x", "y")).unwrap_or((0.0, 0.0));
+            let ext = xfrm_pair(xf, "ext", "cx", "cy");
+            let ch_ext = xfrm_pair(xf, "chExt", "cx", "cy");
+            let axis = |len: f64, ch: Option<f64>, e: Option<f64>, parent: f64| match (ch, e) {
+                (Some(c), _) if c > 0.0 && len > 0.0 => len / c,
+                (_, Some(ex)) if ex > 0.0 => len / ex,
+                _ => parent,
+            };
+            let sx = axis(space.w, ch_ext.map(|s| s.0), ext.map(|s| s.0), space.scale_x);
+            let sy = axis(space.h, ch_ext.map(|s| s.1), ext.map(|s| s.1), space.scale_y);
+            for child in drawing_children(&obj.children) {
+                if !matches!(child.name.as_str(), "pic" | "graphicFrame" | "sp" | "cxnSp" | "grpSp") {
+                    continue;
+                }
+                let cxf = obj_xfrm(child);
+                let (cx0, cy0, cw, ch) = match (xfrm_pair(cxf, "off", "x", "y"), xfrm_pair(cxf, "ext", "cx", "cy")) {
+                    (Some(off), Some(cext)) => (
+                        space.x + (off.0 - origin.0) * sx,
+                        space.y + (off.1 - origin.1) * sy,
+                        cext.0.max(0.0) * sx,
+                        cext.1.max(0.0) * sy,
+                    ),
+                    _ => (space.x, space.y, space.w, space.h),
+                };
+                let canchor = anchor_from_rect(sheet, cx0, cy0, cw, ch, space.mode);
+                let cspace = GroupSpace { x: cx0, y: cy0, w: cw, h: ch, scale_x: sx, scale_y: sy, mode: space.mode };
+                read_drawing_obj(cx, (part, n), rels, sheet, child, canchor, cspace, depth + 1)?;
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -274,7 +370,79 @@ fn read_shape(obj: &El, anchor: Anchor) -> Option<Shape> {
     let text = obj.child("txBody").map(body_text).unwrap_or_default();
     let mut format = read_text_format(obj.child("txBody"));
     format.no_line = ln.is_some_and(|l| l.child("noFill").is_some());
+    format.custom_paths = read_custom_paths(sp);
     Some(Shape { id: 0, kind, anchor, fill, line, text, format, math: Default::default() })
+}
+
+fn read_custom_paths(sp: &El) -> Vec<Vec<[f32; 2]>> {
+    let Some(paths) = sp.path(&["custGeom", "pathLst"]) else { return Vec::new() };
+    let mut out = Vec::new();
+    for path in paths.kids("path").take(64) {
+        let w = path.attr_f64("w").filter(|&v| v > 0.0).unwrap_or(1.0);
+        let h = path.attr_f64("h").filter(|&v| v > 0.0).unwrap_or(1.0);
+        let pt = |e: &El| -> Option<[f32; 2]> {
+            Some([(e.attr_f64("x")? / w).clamp(-10.0, 10.0) as f32, (e.attr_f64("y")? / h).clamp(-10.0, 10.0) as f32])
+        };
+        let mut cur: Vec<[f32; 2]> = Vec::new();
+        for cmd in path.children.iter().take(4096) {
+            match cmd.name.as_str() {
+                "moveTo" => {
+                    if cur.len() >= 2 {
+                        out.push(std::mem::take(&mut cur));
+                    } else {
+                        cur.clear();
+                    }
+                    if let Some(p) = cmd.child("pt").and_then(pt) {
+                        cur.push(p);
+                    }
+                }
+                "lnTo" => {
+                    if let Some(p) = cmd.child("pt").and_then(pt) {
+                        cur.push(p);
+                    }
+                }
+                "cubicBezTo" => {
+                    let mut pts = cmd.kids("pt").filter_map(pt);
+                    if let (Some(&p0), Some(p1), Some(p2), Some(p3)) = (cur.last(), pts.next(), pts.next(), pts.next()) {
+                        for step in 1..=8 {
+                            let t = step as f32 / 8.0;
+                            let u = 1.0 - t;
+                            let x = u * u * u * p0[0] + 3.0 * u * u * t * p1[0] + 3.0 * u * t * t * p2[0] + t * t * t * p3[0];
+                            let y = u * u * u * p0[1] + 3.0 * u * u * t * p1[1] + 3.0 * u * t * t * p2[1] + t * t * t * p3[1];
+                            cur.push([x, y]);
+                        }
+                    }
+                }
+                "quadBezTo" => {
+                    let mut pts = cmd.kids("pt").filter_map(pt);
+                    if let (Some(&p0), Some(p1), Some(p2)) = (cur.last(), pts.next(), pts.next()) {
+                        for step in 1..=6 {
+                            let t = step as f32 / 6.0;
+                            let u = 1.0 - t;
+                            cur.push([u * u * p0[0] + 2.0 * u * t * p1[0] + t * t * p2[0], u * u * p0[1] + 2.0 * u * t * p1[1] + t * t * p2[1]]);
+                        }
+                    }
+                }
+                "close" => {
+                    if let Some(&first) = cur.first()
+                        && cur.last() != Some(&first)
+                    {
+                        cur.push(first);
+                    }
+                    if cur.len() >= 2 {
+                        out.push(std::mem::take(&mut cur));
+                    } else {
+                        cur.clear();
+                    }
+                }
+                _ => {}
+            }
+        }
+        if cur.len() >= 2 {
+            out.push(cur);
+        }
+    }
+    out
 }
 
 /// A shape's text formatting: vertical anchor (`a:bodyPr anchor`), the first paragraph's

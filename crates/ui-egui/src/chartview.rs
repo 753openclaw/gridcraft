@@ -229,7 +229,8 @@ fn paint_shape_text(p: &Painter, wb: &Workbook, sp: &gridcraft_engine::model::Sh
         ShapeTextAnchor::Bottom => r.bottom() - inset - g.size().y,
     };
     let pos = pos2(x, y);
-    let clip = p.with_clip_rect(r.intersect(p.clip_rect()));
+    let box_rect = if text_box { Rect::from_min_max(r.min, pos2(r.max.x, r.max.y.max(pos.y + g.size().y + inset))) } else { r };
+    let clip = p.with_clip_rect(box_rect.intersect(p.clip_rect()));
     // WordArt's drop shadow: the text again, offset down and right, under everything else.
     if let Some(sc) = f.text_shadow.and_then(|c| c.resolve(&wb.theme)).map(theme::color32) {
         let d = (size * 0.05).clamp(1.0, 24.0);
@@ -317,6 +318,19 @@ pub(crate) fn paint_objects(app: &SheetApp, p: &Painter, geo: &Geo, wb: &Arc<Wor
     let mut done = |start: egui::layers::ShapeIdx, rect: Rect| painted.push(PaintedObject { shapes: start.0..p.add(egui::Shape::Noop).0, rect });
     // The grid paints the active workbook: its pictures are cached under it.
     let doc = app.session.active().map_or(0, |d| d.uid);
+    for im in &sh.images {
+        let r = anchor_rect(geo, sh, &im.anchor);
+        if !r.intersects(p.clip_rect()) {
+            continue;
+        }
+        let start = p.add(egui::Shape::Noop);
+        if let Some(tex) = crate::floating_pictures::texture(p.ctx(), doc, im, r) {
+            p.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        } else {
+            p.rect_filled(r, 0.0, Tokens::get(p.ctx()).sheet_track);
+        }
+        done(start, r);
+    }
     for sp in &sh.shapes {
         let r = anchor_rect(geo, sh, &sp.anchor);
         if !r.intersects(p.clip_rect()) {
@@ -325,11 +339,19 @@ pub(crate) fn paint_objects(app: &SheetApp, p: &Painter, geo: &Geo, wb: &Arc<Wor
         let start = p.add(egui::Shape::Noop);
         let mut label = true;
         let fill = sp.fill.resolve(&wb.theme).map(theme::color32).unwrap_or(Color32::TRANSPARENT);
+        let default_line = if matches!(sp.kind, ShapeKind::Line | ShapeKind::Arrow | ShapeKind::Ink) {
+            Color32::DARK_GRAY
+        } else {
+            Color32::TRANSPARENT
+        };
         let line =
-            if sp.format.no_line { Color32::TRANSPARENT } else { sp.line.resolve(&wb.theme).map(theme::color32).unwrap_or(Color32::DARK_GRAY) };
+            if sp.format.no_line { Color32::TRANSPARENT } else { sp.line.resolve(&wb.theme).map(theme::color32).unwrap_or(default_line) };
         match sp.kind {
             // WordArt is only its text (no fill or outline of its own).
             ShapeKind::WordArt => {}
+            _ if !sp.format.custom_paths.is_empty() => {
+                paint_custom_paths(p, r, &sp.format.custom_paths, fill, line);
+            }
             ShapeKind::Rectangle | ShapeKind::TextBox => {
                 p.rect_filled(r, 0.0, fill);
                 p.rect_stroke(r, 0.0, Stroke::new(1.0, line), StrokeKind::Inside);
@@ -384,19 +406,6 @@ pub(crate) fn paint_objects(app: &SheetApp, p: &Painter, geo: &Geo, wb: &Arc<Wor
         }
         if label && !sp.text.is_empty() && !app.editing_text_box(sp.id) {
             paint_shape_text(p, wb, sp, r, geo.z);
-        }
-        done(start, r);
-    }
-    for im in &sh.images {
-        let r = anchor_rect(geo, sh, &im.anchor);
-        if !r.intersects(p.clip_rect()) {
-            continue;
-        }
-        let start = p.add(egui::Shape::Noop);
-        if let Some(tex) = crate::floating_pictures::texture(p.ctx(), doc, im, r) {
-            p.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-        } else {
-            p.rect_filled(r, 0.0, Tokens::get(p.ctx()).sheet_track);
         }
         done(start, r);
     }
@@ -593,12 +602,6 @@ pub fn hit(app: &SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) -> Option<(ObjRef, Re
             return Some((ObjRef::new(ObjKind::Chart, ch.id), r));
         }
     }
-    for im in sh.images.iter().rev() {
-        let r = anchor_rect(geo, sh, &im.anchor);
-        if r.contains(p) {
-            return Some((ObjRef::new(ObjKind::Image, im.id), r));
-        }
-    }
     for s in sh.shapes.iter().rev() {
         let r = anchor_rect(geo, sh, &s.anchor);
         if r.expand(3.0).contains(p) {
@@ -606,7 +609,51 @@ pub fn hit(app: &SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) -> Option<(ObjRef, Re
             return Some((ObjRef::new(kind, s.id), r));
         }
     }
+    for im in sh.images.iter().rev() {
+        let r = anchor_rect(geo, sh, &im.anchor);
+        if r.contains(p) {
+            return Some((ObjRef::new(ObjKind::Image, im.id), r));
+        }
+    }
     None
+}
+
+fn paint_custom_paths(p: &Painter, r: Rect, paths: &[Vec<[f32; 2]>], fill: Color32, line: Color32) {
+    if fill != Color32::TRANSPARENT && r.width() > 0.5 && r.height() > 0.5 {
+        let steps = ((r.height() * 2.0).ceil() as usize).clamp(1, 2000);
+        let step_h = r.height() / steps as f32;
+        let mut xs = Vec::new();
+        for i in 0..steps {
+            let ny = (i as f32 + 0.5) / steps as f32;
+            let sy = r.top() + i as f32 * step_h;
+            xs.clear();
+            for contour in paths {
+                for seg in contour.windows(2) {
+                    let (a, b) = (seg[0], seg[1]);
+                    if (a[1] <= ny && b[1] > ny) || (b[1] <= ny && a[1] > ny) {
+                        let t = (ny - a[1]) / (b[1] - a[1]);
+                        xs.push(a[0] + t * (b[0] - a[0]));
+                    }
+                }
+            }
+            xs.sort_by(|a, b| a.total_cmp(b));
+            for pair in xs.chunks_exact(2) {
+                let x0 = r.left() + pair[0].clamp(0.0, 1.0) * r.width();
+                let x1 = r.left() + pair[1].clamp(0.0, 1.0) * r.width();
+                if x1 > x0 {
+                    p.rect_filled(Rect::from_min_max(pos2(x0, sy), pos2(x1, sy + step_h + 0.4)), 0.0, fill);
+                }
+            }
+        }
+    }
+    if line != Color32::TRANSPARENT {
+        for contour in paths {
+            let pts: Vec<Pos2> = contour.iter().map(|q| pos2(r.left() + q[0] * r.width(), r.top() + q[1] * r.height())).collect();
+            if pts.len() >= 2 {
+                p.add(PathShape::line(pts, PathStroke::new(1.0, line)));
+            }
+        }
+    }
 }
 
 /// The colour ink is painted in: a highlighter (a stroke over 8 pt wide) is translucent, by its
